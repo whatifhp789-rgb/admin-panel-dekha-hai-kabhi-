@@ -1,0 +1,29 @@
+{
+  "settings": {
+    "bot_token": "8824781916:AAGTIeCDxrcmh5c1IOmMR5WVGZ4VykzJGFA",
+    "upi_id": "your-upi@paytm",
+    "welcome_text": "🔥 Welcome to Sanju Store!",
+    "access_link": "https://your-access-link.com",
+    "qr_text": "Scan QR to pay",
+    "custom_qr_file_id": "",
+    "submitted_text": "✅ Request Submitted!\n\n🆔 Order #{order}\n⏳ Your plan will be activated after verification.",
+    "approved_text": "✅ Payment Approved!\n\n🆔 Order #{order} — Plan: {plan}\nHere is your access link:",
+    "declined_text": "❌ Payment Not Verified\n\n🆔 Order #{order} — Plan: {plan}\nPlease contact support.",
+    "demo_channel_id": "-1004349934449",
+    "web_app_url": "https://web-production-18dec.up.railway.app",
+    "support_contact": "@admin_username",
+    "submitted_gif_file_id": "CgACAgQAAxkBAAIBSWp-3gft2GvYV1Zc3M8GNNqfSx0CAAJNBAACDpYVUjTB5K44HMqqPQQ"
+  },
+  "plans": [],
+  "payments": [],
+  "media": [
+    {
+      "scope": "welcome",
+      "kind": "photo",
+      "file_id": "YOUR_FILE_ID_HERE",
+      "position": 1
+    }
+  ],
+  "state": {},
+  "offset": 0
+}
