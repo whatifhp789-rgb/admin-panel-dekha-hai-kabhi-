@@ -1,4 +1,4 @@
-# railway_start.py – FINAL with Idempotency + Full Execution Tracing
+# railway_start.py – FINAL DIAGNOSTIC VERSION
 
 import os
 import json
@@ -10,6 +10,7 @@ import logging
 import sys
 import fcntl
 import uuid
+import socket
 from flask import Flask, request, render_template_string, jsonify
 
 # ==================== CONFIG ====================
@@ -20,15 +21,21 @@ LOCK_FILE = "polling.lock"
 PROCESSED_LOCK_FILE = "processed.lock"
 API = "https://api.telegram.org"
 
+# Generate a unique instance ID for this process
+INSTANCE_ID = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - PID:%(process)d - THREAD:%(thread)d - %(levelname)s - %(message)s'
+    format='%(asctime)s - INST:%(instance)s - PID:%(process)d - THREAD:%(thread)d - %(levelname)s - %(message)s',
+    defaults={'instance': INSTANCE_ID}
 )
 logger = logging.getLogger(__name__)
+# Add instance to all logs
+logger.info(f"🚀 STARTUP INSTANCE_ID={INSTANCE_ID} PID={os.getpid()} PPID={os.getppid()} HOSTNAME={socket.gethostname()}")
 
 app = Flask(__name__)
 
-# In‑memory cache for processed update_ids (per process)
+# In‑memory processed cache (per process) with lock
 _processed_cache = set()
 _cache_lock = threading.Lock()
 
@@ -182,11 +189,12 @@ def set_offset(val):
     d["offset"] = val
     save_data(d)
 
-# ==================== TELEGRAM HELPERS ====================
+# ==================== TELEGRAM HELPERS (with logging) ====================
 def call(method, **payload):
     token = get_setting("bot_token")
     try:
         res = requests.post(f"{API}/bot{token}/{method}", json=payload, timeout=30)
+        logger.info(f"📤 TELEGRAM API CALL {method} -> ok={res.json().get('ok')}")
         return res.json()
     except Exception as e:
         logger.error(f"call error: {e}")
@@ -196,24 +204,28 @@ def send(chat_id, text, keyboard=None):
     args = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if keyboard:
         args["reply_markup"] = keyboard
+    logger.info(f"📤 SEND MESSAGE chat={chat_id} text='{text[:30]}...'")
     return call("sendMessage", **args)
 
 def send_photo(chat_id, file_id, caption="", keyboard=None):
     args = {"chat_id": chat_id, "photo": file_id, "caption": caption[:1024], "parse_mode": "HTML"}
     if keyboard:
         args["reply_markup"] = keyboard
+    logger.info(f"📤 SEND PHOTO chat={chat_id}")
     return call("sendPhoto", **args)
 
 def send_video(chat_id, file_id, caption="", keyboard=None):
     args = {"chat_id": chat_id, "video": file_id, "caption": caption[:1024], "parse_mode": "HTML"}
     if keyboard:
         args["reply_markup"] = keyboard
+    logger.info(f"📤 SEND VIDEO chat={chat_id}")
     return call("sendVideo", **args)
 
 def send_animation(chat_id, file_id, caption="", keyboard=None):
     args = {"chat_id": chat_id, "animation": file_id, "caption": caption[:1024], "parse_mode": "HTML"}
     if keyboard:
         args["reply_markup"] = keyboard
+    logger.info(f"📤 SEND ANIMATION chat={chat_id}")
     return call("sendAnimation", **args)
 
 def send_media_group(chat_id, items, caption=""):
@@ -236,6 +248,7 @@ def send_media_group(chat_id, items, caption=""):
                 entry["caption"] = caption[:1024]
                 entry["parse_mode"] = "HTML"
             media_group.append(entry)
+        logger.info(f"📤 SEND MEDIA GROUP chat={chat_id} count={len(items)}")
         return call("sendMediaGroup", chat_id=chat_id, media=media_group)
 
 def generate_invite_link(chat_id, member_limit=1):
@@ -269,27 +282,27 @@ def review_keyboard(payment_id):
     return {"inline_keyboard": [[{"text": "✅ Approve", "callback_data": f"pay_ok:{payment_id}"}, {"text": "❌ Decline", "callback_data": f"pay_no:{payment_id}"}]]}
 
 # ==================== BOT HANDLERS ====================
-# We'll generate a unique execution_id per /start
 def process_start(update_id, chat_id):
-    exec_id = str(uuid.uuid4())[:8]  # short unique ID
-    logger.info(f"🚀 [START BEGIN] exec={exec_id} update_id={update_id} chat={chat_id}")
+    exec_id = str(uuid.uuid4())[:8]
+    logger.info(f"🚀 [START HANDLER ENTER] exec={exec_id} update_id={update_id} chat={chat_id} PID={os.getpid()} THREAD={threading.get_ident()}")
     try:
         items = media_list("welcome")
         welcome_text = get_setting("welcome_text") or "🔥 Welcome to Sanju Store!"
+        logger.info(f"📝 [WELCOME ENTER] exec={exec_id}")
         if items:
-            logger.info(f"📤 [SEND MEDIA GROUP] exec={exec_id} update_id={update_id}")
+            logger.info(f"📤 [SEND MEDIA GROUP] exec={exec_id}")
             send_media_group(chat_id, items, caption=welcome_text)
         else:
-            logger.info(f"📤 [SEND TEXT] exec={exec_id} update_id={update_id}")
+            logger.info(f"📤 [SEND TEXT] exec={exec_id}")
             send(chat_id, welcome_text)
-        logger.info(f"📤 [SEND KEYBOARD] exec={exec_id} update_id={update_id}")
+        logger.info(f"📤 [SEND KEYBOARD] exec={exec_id}")
         send(chat_id, "Choose a plan 👇", start_keyboard())
-        logger.info(f"✅ [START END] exec={exec_id} update_id={update_id}")
+        logger.info(f"✅ [WELCOME EXIT] exec={exec_id}")
     except Exception as e:
-        logger.error(f"❌ [START EXCEPTION] exec={exec_id} update_id={update_id} error={e}", exc_info=True)
+        logger.error(f"❌ [START EXCEPTION] exec={exec_id} error={e}", exc_info=True)
         # Do NOT re-raise to avoid Telegram retry.
+    logger.info(f"✅ [START HANDLER EXIT] exec={exec_id} update_id={update_id}")
 
-# This handles non-/start messages and other commands
 def handle_other_message(msg):
     chat_id = msg.get("chat", {}).get("id")
     if not chat_id:
@@ -607,7 +620,7 @@ def handle_callback(cq):
 def polling_loop():
     token = get_setting("bot_token")
     offset = get_offset()
-    logger.info(f"🔄 Polling loop started (PID={os.getpid()}, offset={offset})")
+    logger.info(f"🔄 Polling loop started (PID={os.getpid()}, offset={offset}, THREAD={threading.get_ident()})")
 
     while True:
         try:
@@ -619,10 +632,9 @@ def polling_loop():
             if res.get("ok"):
                 for upd in res.get("result", []):
                     update_id = upd["update_id"]
-                    # ---- LOG RECEIVED ----
                     chat_id = upd.get("message", {}).get("chat", {}).get("id") if "message" in upd else None
                     text = upd.get("message", {}).get("text") if "message" in upd else "callback"
-                    logger.info(f"📥 [RECEIVED] update_id={update_id} chat={chat_id} text='{text}'")
+                    logger.info(f"📥 [UPDATE RECEIVED] update_id={update_id} chat={chat_id} text='{text}' PID={os.getpid()} THREAD={threading.get_ident()}")
 
                     # ---- Idempotency check ----
                     if is_update_processed(update_id):
@@ -663,11 +675,12 @@ def polling_loop():
             time.sleep(5)
 
 # ==================== FLASK ROUTES (Admin Panel + API) ====================
-# [Keep all your existing Flask routes here – they are unchanged]
-# For brevity, I'm including a placeholder; you must copy your full routes.
+# [Placeholder – you must paste your existing Flask routes here]
+# They remain unchanged; the logging above will also apply to them.
+
 # ==================== MAIN ====================
 if __name__ == "__main__":
-    logger.info(f"🚀 Application starting - PID={os.getpid()} THREAD={threading.get_ident()}")
+    logger.info(f"🚀 MAIN START - INSTANCE_ID={INSTANCE_ID} PID={os.getpid()} PPID={os.getppid()} HOSTNAME={socket.gethostname()}")
 
     # Clear webhook
     for _ in range(3):
@@ -698,4 +711,5 @@ if __name__ == "__main__":
         threading.Thread(target=polling_loop, daemon=True).start()
 
     port = int(os.environ.get("PORT", 5000))
+    # Use debug=False, threaded=False to avoid extra threads
     app.run(host='0.0.0.0', port=port, debug=False, threaded=False)
