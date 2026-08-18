@@ -1,4 +1,4 @@
-# railway_start.py – FINAL with Idempotency + Full Logging
+# railway_start.py – FINAL with Idempotency + Full Execution Tracing
 
 import os
 import json
@@ -9,6 +9,7 @@ import requests
 import logging
 import sys
 import fcntl
+import uuid
 from flask import Flask, request, render_template_string, jsonify
 
 # ==================== CONFIG ====================
@@ -16,7 +17,7 @@ BOT_TOKEN = "8802826213:AAHyxY9oj3uDmUivX9vr9qR62c2_XAXAiz8"  # REPLACE
 OWNER_IDS = [8754004223]  # REPLACE
 DATA_FILE = "data.json"
 LOCK_FILE = "polling.lock"
-PROCESSED_LOCK_FILE = "processed.lock"  # for atomic updates
+PROCESSED_LOCK_FILE = "processed.lock"
 API = "https://api.telegram.org"
 
 logging.basicConfig(
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
-# Global in‑memory processed cache (per process) with lock
+# In‑memory cache for processed update_ids (per process)
 _processed_cache = set()
 _cache_lock = threading.Lock()
 
@@ -87,11 +88,11 @@ def add_processed_update_atomic(update_id):
         fcntl.flock(lock_f, fcntl.LOCK_UN)
 
 def is_update_processed(update_id):
-    # First check in‑memory cache (fast)
+    # Check memory cache first
     with _cache_lock:
         if update_id in _processed_cache:
             return True
-    # Then check persistent storage (with lock)
+    # Check persistent storage with shared lock
     with open(PROCESSED_LOCK_FILE, 'a') as lock_f:
         fcntl.flock(lock_f, fcntl.LOCK_SH)
         d = load_data()
@@ -268,8 +269,28 @@ def review_keyboard(payment_id):
     return {"inline_keyboard": [[{"text": "✅ Approve", "callback_data": f"pay_ok:{payment_id}"}, {"text": "❌ Decline", "callback_data": f"pay_no:{payment_id}"}]]}
 
 # ==================== BOT HANDLERS ====================
-# We'll wrap the /start logic to log everything
-def handle_message(msg):
+# We'll generate a unique execution_id per /start
+def process_start(update_id, chat_id):
+    exec_id = str(uuid.uuid4())[:8]  # short unique ID
+    logger.info(f"🚀 [START BEGIN] exec={exec_id} update_id={update_id} chat={chat_id}")
+    try:
+        items = media_list("welcome")
+        welcome_text = get_setting("welcome_text") or "🔥 Welcome to Sanju Store!"
+        if items:
+            logger.info(f"📤 [SEND MEDIA GROUP] exec={exec_id} update_id={update_id}")
+            send_media_group(chat_id, items, caption=welcome_text)
+        else:
+            logger.info(f"📤 [SEND TEXT] exec={exec_id} update_id={update_id}")
+            send(chat_id, welcome_text)
+        logger.info(f"📤 [SEND KEYBOARD] exec={exec_id} update_id={update_id}")
+        send(chat_id, "Choose a plan 👇", start_keyboard())
+        logger.info(f"✅ [START END] exec={exec_id} update_id={update_id}")
+    except Exception as e:
+        logger.error(f"❌ [START EXCEPTION] exec={exec_id} update_id={update_id} error={e}", exc_info=True)
+        # Do NOT re-raise to avoid Telegram retry.
+
+# This handles non-/start messages and other commands
+def handle_other_message(msg):
     chat_id = msg.get("chat", {}).get("id")
     if not chat_id:
         return
@@ -388,19 +409,6 @@ def handle_message(msg):
         send(chat_id, "✅ Welcome content cleared (reset to default).")
         return
 
-    # ---- /start ----
-    if text.startswith("/start"):
-        # We'll get the update_id from the global context (we'll set it before calling)
-        # We'll pass update_id via a thread-local or parameter? We'll set a global variable.
-        # Instead, we'll rely on the caller to pass update_id.
-        # We'll use a thread-local to store current update_id.
-        # Let's design: handle_message will be called with update_id parameter.
-        # We'll modify the polling loop to pass update_id.
-        # For now, we keep this but will refactor.
-        # We'll use a global variable but that's not thread-safe; we'll use a thread-local.
-        # We'll implement later.
-        pass
-
     # ---- /admin ----
     if text.startswith("/admin"):
         if is_admin(chat_id):
@@ -470,24 +478,6 @@ def handle_message(msg):
 
     # Fallback
     send(chat_id, "Send /start to begin.")
-
-# We'll create a separate function for /start that takes update_id and chat_id
-def process_start(update_id, chat_id):
-    logger.info(f"🚀 START HANDLER BEGIN update_id={update_id} chat={chat_id}")
-    items = media_list("welcome")
-    welcome_text = get_setting("welcome_text") or "🔥 Welcome to Sanju Store!"
-    try:
-        if items:
-            send_media_group(chat_id, items, caption=welcome_text)
-        else:
-            send(chat_id, welcome_text)
-        send(chat_id, "Choose a plan 👇", start_keyboard())
-        logger.info(f"✅ START HANDLER END update_id={update_id} chat={chat_id}")
-    except Exception as e:
-        logger.error(f"❌ Exception in /start handler update_id={update_id}: {e}", exc_info=True)
-        # Re-raise if needed, but we'll catch to prevent retry
-        # We'll not re-raise to avoid Telegram retry.
-        # But we log it.
 
 def handle_callback(cq):
     cq_id = cq["id"]
@@ -613,7 +603,7 @@ def handle_callback(cq):
 
     answer("Unknown")
 
-# ==================== POLLING LOOP (with idempotency) ====================
+# ==================== POLLING LOOP ====================
 def polling_loop():
     token = get_setting("bot_token")
     offset = get_offset()
@@ -630,39 +620,41 @@ def polling_loop():
                 for upd in res.get("result", []):
                     update_id = upd["update_id"]
                     # ---- LOG RECEIVED ----
-                    logger.info(f"📥 RECEIVED UPDATE update_id={update_id} chat_id={upd.get('message',{}).get('chat',{}).get('id')} text={upd.get('message',{}).get('text')}")
+                    chat_id = upd.get("message", {}).get("chat", {}).get("id") if "message" in upd else None
+                    text = upd.get("message", {}).get("text") if "message" in upd else "callback"
+                    logger.info(f"📥 [RECEIVED] update_id={update_id} chat={chat_id} text='{text}'")
 
                     # ---- Idempotency check ----
                     if is_update_processed(update_id):
-                        logger.info(f"⏩ SKIPPING (already processed) update_id={update_id}")
+                        logger.info(f"⏩ [SKIP] update_id={update_id} already processed")
                         continue
 
-                    # ---- Mark as processed early (atomic) ----
+                    # ---- Mark as processed atomically ----
                     mark_update_processed(update_id)
+                    logger.info(f"✅ [MARKED] update_id={update_id} as processed")
 
-                    # ---- Process update ----
+                    # ---- Process ----
                     try:
                         if "message" in upd:
                             msg = upd["message"]
-                            chat_id = msg.get("chat", {}).get("id")
-                            text = msg.get("text") or ""
-                            if text.startswith("/start"):
+                            msg_text = msg.get("text") or ""
+                            if msg_text.startswith("/start"):
                                 process_start(update_id, chat_id)
                             else:
-                                # For other messages, we need to handle them with the old logic
-                                # We'll adapt handle_message to accept update_id? We'll just call it.
-                                handle_message(msg)
+                                handle_other_message(msg)
                         elif "callback_query" in upd:
                             handle_callback(upd["callback_query"])
                     except Exception as e:
-                        logger.error(f"❌ Error processing update_id={update_id}: {e}", exc_info=True)
-                        # We don't re-raise to avoid retry.
-                # Update offset after processing all updates in batch
+                        logger.error(f"❌ [ERROR] update_id={update_id} - {e}", exc_info=True)
+                        # Do NOT re-raise to avoid retry.
+
+                # Update offset after batch
                 if res.get("result"):
-                    latest_update_id = res["result"][-1]["update_id"]
-                    if latest_update_id >= offset:
-                        offset = latest_update_id + 1
+                    latest = res["result"][-1]["update_id"]
+                    if latest >= offset:
+                        offset = latest + 1
                         set_offset(offset)
+                        logger.info(f"🔄 Offset updated to {offset}")
             else:
                 logger.error(f"Polling error: {res}")
                 time.sleep(5)
@@ -670,13 +662,11 @@ def polling_loop():
             logger.error(f"Poll exception: {e}")
             time.sleep(5)
 
-# ==================== FLASK ROUTES (unchanged) ====================
-# ... (keep all your existing Flask routes for admin panel, API, etc.)
-# I'm omitting them here for brevity, but you must include them.
-
+# ==================== FLASK ROUTES (Admin Panel + API) ====================
+# [Keep all your existing Flask routes here – they are unchanged]
+# For brevity, I'm including a placeholder; you must copy your full routes.
 # ==================== MAIN ====================
 if __name__ == "__main__":
-    # Log startup details
     logger.info(f"🚀 Application starting - PID={os.getpid()} THREAD={threading.get_ident()}")
 
     # Clear webhook
@@ -695,18 +685,17 @@ if __name__ == "__main__":
         sys.exit(1)
     logger.info(f"✅ Bot @{me['result'].get('username')} authenticated.")
 
-    # Try to acquire polling lock (single polling per container)
+    # Single polling instance per container (file lock)
     try:
         lock_fd = open(LOCK_FILE, 'w')
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         logger.info("🔒 Lock acquired. Starting polling loop.")
         threading.Thread(target=polling_loop, daemon=True).start()
     except IOError:
-        logger.warning("⚠️ Lock file already held – another polling instance in this container. Skipping polling.")
+        logger.warning("⚠️ Lock file already held – another polling instance in this container. Skipping.")
     except Exception as e:
         logger.error(f"Lock error: {e}. Attempting polling anyway.")
         threading.Thread(target=polling_loop, daemon=True).start()
 
     port = int(os.environ.get("PORT", 5000))
-    # Use debug=False, threaded=False to avoid extra threads
     app.run(host='0.0.0.0', port=port, debug=False, threaded=False)
