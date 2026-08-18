@@ -1,4 +1,4 @@
-# railway_start.py – FINAL (Duplicate Reply FIXED + Welcome Media Album)
+# railway_start.py – FINAL (Duplicate Fix + Welcome Admin Commands)
 
 import os
 import json
@@ -10,8 +10,8 @@ import logging
 from flask import Flask, request, render_template_string, jsonify
 
 # ==================== CONFIG ====================
-BOT_TOKEN = "8893379278:AAEOIQF5fdrGtWqikRDr2_hiBxbBjjzKlLM"  # <-- APNA NAYA TOKEN DAALO
-OWNER_IDS = [7130712170]  # <-- APNA CHAT_ID
+BOT_TOKEN = "8802826213:AAHyxY9oj3uDmUivX9vr9qR62c2_XAXAiz8"  # <-- APNA NAYA TOKEN DAALO
+OWNER_IDS = [8754004223]  # <-- APNA CHAT_ID
 DATA_FILE = "data.json"
 API = "https://api.telegram.org"
 
@@ -295,6 +295,76 @@ def handle_message(msg):
             send(chat_id, "Reply to a media message with /getid")
             return
 
+    # ==================== ADMIN WELCOME COMMANDS ====================
+    if text.startswith("/setwelcome"):
+        if not is_admin(chat_id):
+            send(chat_id, "❌ Not authorized.")
+            return
+        new_text = text.replace("/setwelcome", "").strip()
+        if not new_text:
+            send(chat_id, "Usage: /setwelcome <your welcome text>")
+            return
+        set_setting("welcome_text", new_text)
+        send(chat_id, f"✅ Welcome text updated!\n\n{new_text}")
+        return
+
+    if text.startswith("/setvideo"):
+        if not is_admin(chat_id):
+            send(chat_id, "❌ Not authorized.")
+            return
+        # Expect reply to a video or animation
+        reply = msg.get("reply_to_message")
+        if not reply:
+            send(chat_id, "Please reply to a video or animation with /setvideo")
+            return
+        vid = None
+        if reply.get("video"):
+            vid = reply["video"]["file_id"]
+            kind = "video"
+        elif reply.get("animation"):
+            vid = reply["animation"]["file_id"]
+            kind = "animation"
+        else:
+            send(chat_id, "Reply must be a video or animation (GIF).")
+            return
+        # Store in media list with scope "welcome"
+        d = load_data()
+        # Remove any existing welcome media (optional: we can keep multiple, but we'll replace)
+        d["media"] = [m for m in d.get("media", []) if m.get("scope") != "welcome"]
+        d.setdefault("media", []).append({
+            "scope": "welcome",
+            "kind": kind,
+            "file_id": vid,
+            "position": 1
+        })
+        save_data(d)
+        send(chat_id, f"✅ Welcome video updated! (kind: {kind})")
+        return
+
+    if text.startswith("/previewwelcome"):
+        if not is_admin(chat_id):
+            send(chat_id, "❌ Not authorized.")
+            return
+        welcome_text = get_setting("welcome_text") or "🔥 Welcome to Sanju Store!"
+        items = media_list("welcome")
+        if items:
+            send_media_group(chat_id, items, caption=welcome_text)
+        else:
+            send(chat_id, welcome_text)
+        send(chat_id, "👆 This is your current welcome content.")
+        return
+
+    if text.startswith("/clearwelcome"):
+        if not is_admin(chat_id):
+            send(chat_id, "❌ Not authorized.")
+            return
+        d = load_data()
+        d["media"] = [m for m in d.get("media", []) if m.get("scope") != "welcome"]
+        set_setting("welcome_text", "🔥 Welcome to Sanju Store!")
+        save_data(d)
+        send(chat_id, "✅ Welcome content cleared (reset to default).")
+        return
+
     # ==================== /start with WELCOME MEDIA ALBUM ====================
     if text.startswith("/start"):
         items = media_list("welcome")
@@ -307,7 +377,7 @@ def handle_message(msg):
             # Agar media nahi hai toh sirf text bhejo
             send(chat_id, welcome_text)
         
-        # Phir plans keyboard bhejo
+        # Phir plans keyboard bhejo (always one message)
         send(chat_id, "Choose a plan 👇", start_keyboard())
         return
 
