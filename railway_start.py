@@ -1,4 +1,4 @@
-# railway_start.py – FINAL DIAGNOSTIC VERSION
+# railway_start.py – FINAL (Fixed logging + all instrumentation)
 
 import os
 import json
@@ -24,13 +24,19 @@ API = "https://api.telegram.org"
 # Generate a unique instance ID for this process
 INSTANCE_ID = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
+# ==================== LOGGING SETUP (fixed) ====================
+class InstanceFilter(logging.Filter):
+    def filter(self, record):
+        record.instance = INSTANCE_ID
+        return True
+
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - INST:%(instance)s - PID:%(process)d - THREAD:%(thread)d - %(levelname)s - %(message)s',
-    defaults={'instance': INSTANCE_ID}
+    format='%(asctime)s - INST:%(instance)s - PID:%(process)d - THREAD:%(thread)d - %(levelname)s - %(message)s'
 )
+root_logger = logging.getLogger()
+root_logger.addFilter(InstanceFilter())
 logger = logging.getLogger(__name__)
-# Add instance to all logs
 logger.info(f"🚀 STARTUP INSTANCE_ID={INSTANCE_ID} PID={os.getpid()} PPID={os.getppid()} HOSTNAME={socket.gethostname()}")
 
 app = Flask(__name__)
@@ -95,11 +101,9 @@ def add_processed_update_atomic(update_id):
         fcntl.flock(lock_f, fcntl.LOCK_UN)
 
 def is_update_processed(update_id):
-    # Check memory cache first
     with _cache_lock:
         if update_id in _processed_cache:
             return True
-    # Check persistent storage with shared lock
     with open(PROCESSED_LOCK_FILE, 'a') as lock_f:
         fcntl.flock(lock_f, fcntl.LOCK_SH)
         d = load_data()
@@ -189,7 +193,7 @@ def set_offset(val):
     d["offset"] = val
     save_data(d)
 
-# ==================== TELEGRAM HELPERS (with logging) ====================
+# ==================== TELEGRAM HELPERS ====================
 def call(method, **payload):
     token = get_setting("bot_token")
     try:
@@ -300,7 +304,6 @@ def process_start(update_id, chat_id):
         logger.info(f"✅ [WELCOME EXIT] exec={exec_id}")
     except Exception as e:
         logger.error(f"❌ [START EXCEPTION] exec={exec_id} error={e}", exc_info=True)
-        # Do NOT re-raise to avoid Telegram retry.
     logger.info(f"✅ [START HANDLER EXIT] exec={exec_id} update_id={update_id}")
 
 def handle_other_message(msg):
@@ -636,16 +639,13 @@ def polling_loop():
                     text = upd.get("message", {}).get("text") if "message" in upd else "callback"
                     logger.info(f"📥 [UPDATE RECEIVED] update_id={update_id} chat={chat_id} text='{text}' PID={os.getpid()} THREAD={threading.get_ident()}")
 
-                    # ---- Idempotency check ----
                     if is_update_processed(update_id):
                         logger.info(f"⏩ [SKIP] update_id={update_id} already processed")
                         continue
 
-                    # ---- Mark as processed atomically ----
                     mark_update_processed(update_id)
                     logger.info(f"✅ [MARKED] update_id={update_id} as processed")
 
-                    # ---- Process ----
                     try:
                         if "message" in upd:
                             msg = upd["message"]
@@ -658,9 +658,7 @@ def polling_loop():
                             handle_callback(upd["callback_query"])
                     except Exception as e:
                         logger.error(f"❌ [ERROR] update_id={update_id} - {e}", exc_info=True)
-                        # Do NOT re-raise to avoid retry.
 
-                # Update offset after batch
                 if res.get("result"):
                     latest = res["result"][-1]["update_id"]
                     if latest >= offset:
@@ -675,8 +673,8 @@ def polling_loop():
             time.sleep(5)
 
 # ==================== FLASK ROUTES (Admin Panel + API) ====================
-# [Placeholder – you must paste your existing Flask routes here]
-# They remain unchanged; the logging above will also apply to them.
+# [PASTE YOUR EXISTING FLASK ROUTES HERE]
+# They are unchanged – include all your /api/... routes and the index page.
 
 # ==================== MAIN ====================
 if __name__ == "__main__":
@@ -711,5 +709,4 @@ if __name__ == "__main__":
         threading.Thread(target=polling_loop, daemon=True).start()
 
     port = int(os.environ.get("PORT", 5000))
-    # Use debug=False, threaded=False to avoid extra threads
     app.run(host='0.0.0.0', port=port, debug=False, threaded=False)
