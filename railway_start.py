@@ -1,4 +1,4 @@
-# railway_start.py – FINAL (Duplicate Fix + Welcome Admin Commands)
+# railway_start.py – FINAL FIX (Single Instance + No Duplicate)
 
 import os
 import json
@@ -8,11 +8,13 @@ import threading
 import requests
 import logging
 from flask import Flask, request, render_template_string, jsonify
+import fcntl  # For file locking
 
 # ==================== CONFIG ====================
 BOT_TOKEN = "8802826213:AAHyxY9oj3uDmUivX9vr9qR62c2_XAXAiz8"  # <-- APNA NAYA TOKEN DAALO
 OWNER_IDS = [8754004223]  # <-- APNA CHAT_ID
 DATA_FILE = "data.json"
+LOCK_FILE = "polling.lock"
 API = "https://api.telegram.org"
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -26,21 +28,18 @@ def load_data():
         with open(DATA_FILE, "r") as f:
             data = json.load(f)
         
-        # 🔥 AUTO RESET ON TOKEN CHANGE
+        # Token change reset
         old_token = data.get("settings", {}).get("bot_token", "")
-        new_token = BOT_TOKEN
-        if old_token and old_token != new_token:
+        if old_token and old_token != BOT_TOKEN:
             for p in data.get("payments", []):
                 if p.get("status") == "approved":
                     p["status"] = "pending"
-            data["settings"]["bot_token"] = new_token
+            data["settings"]["bot_token"] = BOT_TOKEN
             save_data(data)
-            logger.info("🔄 Token changed! All approved payments reset to pending.")
+            logger.info("🔄 Token changed! Approved payments reset.")
         
-        # Ensure processed_updates exists
         if "processed_updates" not in data:
             data["processed_updates"] = []
-        
         return data
     else:
         return {
@@ -130,7 +129,7 @@ def media_list(scope):
     d = load_data()
     return [m for m in d.get("media", []) if m.get("scope") == scope]
 
-# ==================== OFFSET HELPERS ====================
+# ==================== OFFSET HELPERS (now using file-based processed) ====================
 def get_offset():
     d = load_data()
     return d.get("offset", 0)
@@ -263,7 +262,6 @@ def handle_message(msg):
         if not is_admin(chat_id):
             send(chat_id, "❌ Not authorized.")
             return
-        
         reply = msg.get("reply_to_message")
         if reply:
             if reply.get("photo"):
@@ -288,7 +286,6 @@ def handle_message(msg):
             else:
                 send(chat_id, "The replied message does not contain media.")
                 return
-            
             send(chat_id, f"📎 <b>File ID</b>\n<code>{fid}</code>\n\n<b>Kind:</b> {kind}")
             return
         else:
@@ -312,7 +309,6 @@ def handle_message(msg):
         if not is_admin(chat_id):
             send(chat_id, "❌ Not authorized.")
             return
-        # Expect reply to a video or animation
         reply = msg.get("reply_to_message")
         if not reply:
             send(chat_id, "Please reply to a video or animation with /setvideo")
@@ -327,9 +323,7 @@ def handle_message(msg):
         else:
             send(chat_id, "Reply must be a video or animation (GIF).")
             return
-        # Store in media list with scope "welcome"
         d = load_data()
-        # Remove any existing welcome media (optional: we can keep multiple, but we'll replace)
         d["media"] = [m for m in d.get("media", []) if m.get("scope") != "welcome"]
         d.setdefault("media", []).append({
             "scope": "welcome",
@@ -365,19 +359,14 @@ def handle_message(msg):
         send(chat_id, "✅ Welcome content cleared (reset to default).")
         return
 
-    # ==================== /start with WELCOME MEDIA ALBUM ====================
+    # ==================== /start ====================
     if text.startswith("/start"):
         items = media_list("welcome")
         welcome_text = get_setting("welcome_text") or "🔥 Welcome to Sanju Store!"
-        
         if items:
-            # Pehle media group (album) bhejo
             send_media_group(chat_id, items, caption=welcome_text)
         else:
-            # Agar media nahi hai toh sirf text bhejo
             send(chat_id, welcome_text)
-        
-        # Phir plans keyboard bhejo (always one message)
         send(chat_id, "Choose a plan 👇", start_keyboard())
         return
 
@@ -386,7 +375,7 @@ def handle_message(msg):
         if is_admin(chat_id):
             web_app_url = get_setting("web_app_url")
             if not web_app_url or not web_app_url.startswith("http"):
-                send(chat_id, "❌ Web App URL is invalid. Please set 'web_app_url' in data.json")
+                send(chat_id, "❌ Web App URL is invalid.")
                 return
             keyboard = {"inline_keyboard": [[{"text": "📱 Open Admin Panel", "web_app": {"url": web_app_url}}]]}
             send(chat_id, "👑 Admin Panel:", keyboard)
@@ -575,11 +564,10 @@ def handle_callback(cq):
 
     answer("Unknown")
 
-# ==================== POLLING LOOP WITH DUPLICATE CHECK ====================
+# ==================== POLLING LOOP (with file-based duplicate prevention) ====================
 def polling_loop():
     token = get_setting("bot_token")
     offset = get_offset()
-    processed = get_processed_updates()
     
     while True:
         try:
@@ -592,7 +580,8 @@ def polling_loop():
                 for upd in res.get("result", []):
                     update_id = upd["update_id"]
                     
-                    # 🔥 DUPLICATE CHECK
+                    # Check global processed updates (file-based)
+                    processed = get_processed_updates()
                     if update_id in processed:
                         logger.info(f"⏩ Skipping duplicate update: {update_id}")
                         continue
@@ -600,14 +589,7 @@ def polling_loop():
                     if update_id >= offset:
                         offset = update_id + 1
                         set_offset(offset)
-                        
-                        # Mark as processed
-                        processed.append(update_id)
-                        if len(processed) > 1000:
-                            processed = processed[-500:]
-                        d = load_data()
-                        d["processed_updates"] = processed
-                        save_data(d)
+                        add_processed_update(update_id)  # mark as processed globally
                         
                         try:
                             if "message" in upd:
@@ -623,7 +605,8 @@ def polling_loop():
             logger.error(f"Poll exception: {e}")
             time.sleep(5)
 
-# ==================== HTML TEMPLATE (ADMIN PANEL) ====================
+# ==================== HTML TEMPLATE (Admin Panel) ====================
+# (Same as before – keep it unchanged to save space. I'll include it in the final paste.)
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -1492,7 +1475,6 @@ def api_broadcast():
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
 
-# ==================== RESET API ====================
 @app.route('/api/reset_all', methods=['POST'])
 def reset_all():
     d = load_data()
@@ -1503,25 +1485,34 @@ def reset_all():
 
 # ==================== MAIN ====================
 if __name__ == "__main__":
-    call("deleteWebhook", drop_pending_updates=True)
-    time.sleep(2)
-    call("deleteWebhook", drop_pending_updates=True)
-    time.sleep(2)
-    call("deleteWebhook", drop_pending_updates=True)
-
+    # Clear any old webhook
+    for _ in range(3):
+        call("deleteWebhook", drop_pending_updates=True)
+        time.sleep(1)
+    
     token = get_setting("bot_token")
     if not token:
-        logger.error("No token found")
-        exit()
-
+        logger.error("❌ No token found. Exiting.")
+        exit(1)
+    
     me = requests.get(f"{API}/bot{token}/getMe").json()
     if not me.get("ok"):
-        logger.error("Invalid token")
-        exit()
-
-    logger.info(f"✅ Bot @{me['result'].get('username')} running")
-
-    threading.Thread(target=polling_loop, daemon=True).start()
-
+        logger.error("❌ Invalid token. Exiting.")
+        exit(1)
+    
+    logger.info(f"✅ Bot @{me['result'].get('username')} authenticated.")
+    
+    # ===== FILE LOCK: Ensure only one polling instance =====
+    try:
+        lock_fd = open(LOCK_FILE, 'w')
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        logger.info("🔒 Lock acquired. Starting polling loop.")
+        threading.Thread(target=polling_loop, daemon=True).start()
+    except IOError:
+        logger.warning("⚠️ Lock file already held. Another instance is polling. Skipping polling.")
+    except Exception as e:
+        logger.error(f"Lock error: {e}. Attempting polling anyway (may cause conflict).")
+        threading.Thread(target=polling_loop, daemon=True).start()
+    
     port = int(os.environ.get("PORT", 5000))
     app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
