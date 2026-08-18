@@ -11,8 +11,8 @@ from flask import Flask, request, render_template_string, jsonify
 import fcntl  # For file locking
 
 # ==================== CONFIG ====================
-BOT_TOKEN = "8893379278:AAEOIQF5fdrGtWqikRDr2_hiBxbBjjzKlLM"  # <-- REPLACE WITH YOUR TOKEN
-OWNER_IDS = [7130712170]  # <-- REPLACE WITH YOUR CHAT_ID
+BOT_TOKEN = "8802826213:AAHyxY9oj3uDmUivX9vr9qR62c2_XAXAiz8"  # <-- REPLACE WITH YOUR TOKEN
+OWNER_IDS = [8754004223]  # <-- REPLACE WITH YOUR CHAT_ID
 DATA_FILE = "data.json"
 LOCK_FILE = "polling.lock"
 API = "https://api.telegram.org"
